@@ -147,6 +147,18 @@ let detectorPromise,stream,ticket=0,frameId,prevTime=-1,prevRun=0
 let candidate='',since=0,stable='',lastSeen=0,anchor=null,wide=false
 const ctx=$('#bones').getContext('2d')
 const connections=[[0,1,2,3,4],[0,5,6,7,8],[5,9,10,11,12],[9,13,14,15,16],[13,17,18,19,20],[0,17]]
+function decodeVisionAsset(base64){
+  const padding=base64.endsWith('==')?2:Number(base64.endsWith('='))
+  const bytes=new Uint8Array(base64.length/4*3-padding)
+  // Decode complete Base64 groups in chunks to keep temporary memory bounded.
+  const chunkSize=65536
+  let offset=0
+  for(let start=0;start<base64.length;start+=chunkSize){
+    const chunk=atob(base64.slice(start,start+chunkSize))
+    for(let i=0;i<chunk.length;i++)bytes[offset++]=chunk.charCodeAt(i)
+  }
+  return bytes
+}
 function getDetector(){
   if(detectorPromise)return detectorPromise
   detectorPromise=(async()=>{
@@ -155,9 +167,8 @@ function getDetector(){
       s.src='engine/vision.js';s.onload=resolve;s.onerror=reject
       document.head.append(s)
     })
-    const decode=str=>Uint8Array.from(atob(str),ch=>ch.charCodeAt(0))
-    const url=URL.createObjectURL(new Blob([decode(assets.wasm)],{type:'application/wasm'}))
-    const bytes=decode(assets.model)
+    const url=URL.createObjectURL(new Blob([decodeVisionAsset(assets.wasm)],{type:'application/wasm'}))
+    const bytes=decodeVisionAsset(assets.model)
     const loader=URL.createObjectURL(new Blob([assets.loader],{type:'text/javascript'}))
     window.assets=null
     try{
