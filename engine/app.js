@@ -142,8 +142,8 @@ $('#music').onclick=async()=>{
   if(sound)chime(scene)
 }
 
-// On-device inference. The script, model and WASM are loaded from the same folder.
-let detectorPromise,stream,ticket=0,frameId,prevTime=-1,prevRun=0
+// On-device inference. The website loads separate assets and the local file uses the offline bundle.
+let detectorPromise,detectorStatus='',stream,ticket=0,frameId,prevTime=-1,prevRun=0
 let candidate='',since=0,stable='',lastSeen=0,anchor=null,wide=false
 const ctx=$('#bones').getContext('2d')
 const connections=[[0,1,2,3,4],[0,5,6,7,8],[5,9,10,11,12],[9,13,14,15,16],[13,17,18,19,20],[0,17]]
@@ -159,27 +159,88 @@ function decodeVisionAsset(base64){
   }
   return bytes
 }
-function getDetector(){
-  if(detectorPromise)return detectorPromise
-  detectorPromise=(async()=>{
-    await new Promise((resolve,reject)=>{
-      const s=document.createElement('script')
-      s.src='engine/vision.js';s.onload=resolve;s.onerror=reject
-      document.head.append(s)
+function withDeadline(task,ms,message){
+  let timer
+  const timeout=new Promise((_,reject)=>{
+    timer=setTimeout(()=>reject(new Error(message)),ms)
+  })
+  return Promise.race([task,timeout]).finally(()=>clearTimeout(timer))
+}
+function setDetectorStatus(message){
+  detectorStatus=message
+  if(stream)$('#gesture').textContent=message
+}
+async function loadVisionScript(src){
+  const script=document.createElement('script')
+  try{
+    const loaded=new Promise((resolve,reject)=>{
+      script.src=src
+      script.onload=resolve
+      script.onerror=()=>reject(new Error('手势组件下载失败，请检查网络后重试'))
+      document.head.append(script)
     })
-    const url=URL.createObjectURL(new Blob([decodeVisionAsset(assets.wasm)],{type:'application/wasm'}))
-    const bytes=decodeVisionAsset(assets.model)
-    const loader=URL.createObjectURL(new Blob([assets.loader],{type:'text/javascript'}))
-    window.assets=null
-    try{
-      const files={wasmLoaderPath:loader,wasmBinaryPath:url}
-      return await vision.HandLandmarker.createFromOptions(files,{
-        baseOptions:{modelAssetBuffer:bytes,delegate:'CPU'},
-        runningMode:'VIDEO',numHands:2,minHandDetectionConfidence:.54,
-        minHandPresenceConfidence:.52,minTrackingConfidence:.52
-      })
-    }finally{URL.revokeObjectURL(url);URL.revokeObjectURL(loader)}
-  })().catch(err=>{detectorPromise=null;throw err})
+    await withDeadline(loaded,15000,'手势组件下载超时，请检查网络后重试')
+  }catch(err){
+    script.remove()
+    throw err
+  }
+}
+async function loadModel(url){
+  const controller=new AbortController()
+  const timer=setTimeout(()=>controller.abort(),40000)
+  try{
+    const response=await fetch(url,{signal:controller.signal})
+    if(!response.ok)throw new Error(`HTTP ${response.status}`)
+    return new Uint8Array(await response.arrayBuffer())
+  }catch(err){
+    const message=err.name==='AbortError'?'手势模型下载超时，请检查网络后重试':'手势模型下载失败，请检查网络后重试'
+    throw new Error(message,{cause:err})
+  }finally{clearTimeout(timer)}
+}
+function createLandmarker(files,bytes){
+  setDetectorStatus('正在启动手势识别引擎…')
+  return window.vision.HandLandmarker.createFromOptions(files,{
+    canvas:document.createElement('canvas'),
+    baseOptions:{modelAssetBuffer:bytes,delegate:'CPU'},
+    runningMode:'VIDEO',numHands:2,minHandDetectionConfidence:.54,
+    minHandPresenceConfidence:.52,minTrackingConfidence:.52
+  }).catch(err=>{
+    throw new Error('手势识别引擎启动失败，可尝试用 Chrome 打开',{cause:err})
+  })
+}
+async function createWebDetector(){
+  if(typeof WebAssembly==='undefined')throw new Error('当前浏览器不支持手势识别引擎，请用 Chrome 打开')
+  const folder='engine/hand'
+  setDetectorStatus('正在下载手势模型…')
+  const [,bytes]=await Promise.all([
+    window.vision?.HandLandmarker||loadVisionScript(`${folder}/vision.js`),
+    loadModel(`${folder}/hand_landmarker.task`)
+  ])
+  const files=await window.vision.FilesetResolver.forVisionTasks(folder)
+  return createLandmarker(files,bytes)
+}
+async function createOfflineDetector(){
+  setDetectorStatus('正在读取离线手势模型…')
+  await loadVisionScript('engine/vision.js')
+  const {model,wasm,loader}=window.assets
+  const bytes=decodeVisionAsset(model)
+  const binary=URL.createObjectURL(new Blob([decodeVisionAsset(wasm)],{type:'application/wasm'}))
+  const script=URL.createObjectURL(new Blob([loader],{type:'text/javascript'}))
+  window.assets=null
+  try{
+    return await createLandmarker({wasmLoaderPath:script,wasmBinaryPath:binary},bytes)
+  }finally{
+    URL.revokeObjectURL(binary)
+    URL.revokeObjectURL(script)
+  }
+}
+function getDetector(){
+  if(detectorPromise){
+    setDetectorStatus(detectorStatus)
+    return detectorPromise
+  }
+  const load=location.protocol==='file:'?createOfflineDetector:createWebDetector
+  detectorPromise=load().catch(err=>{detectorPromise=null;throw err})
   return detectorPromise
 }
 function paintHand(hand){
@@ -259,14 +320,17 @@ camera.onclick=async()=>{
   if(!navigator.mediaDevices?.getUserMedia){notice('请在 Chrome 或 Edge 中打开此文件');return}
   const id=++ticket
   camera.setAttribute('aria-pressed','true');$('#camera span').textContent='取消启动'
+  let startingModel=false
   try{
     const src=await navigator.mediaDevices.getUserMedia({video:{width:{ideal:640},height:{ideal:480},facingMode:'user'},audio:false})
     if(id!==ticket){src.getTracks().forEach(t=>t.stop());return}
     stream=src
     src.getVideoTracks()[0].onended=()=>{if(id===ticket){stopCamera();notice('摄像头已断开')}}
-    video.srcObject=src;$('#tracking').hidden=false;$('#gesture').textContent='正在加载本地模型…'
-    await video.play()
-    const detector=await getDetector()
+    video.srcObject=src;$('#tracking').hidden=false;$('#gesture').textContent='正在播放摄像头画面…'
+    await withDeadline(video.play(),10000,'摄像头画面未开始播放，请重新开启手势')
+    if(id!==ticket)return
+    startingModel=true
+    const detector=await withDeadline(getDetector(),75000,'手势识别引擎启动超时，请刷新后用 Chrome 重试')
     if(id!==ticket)return
     $('#camera span').textContent='关闭手势';hints()
     $('#gesture').textContent='请将手放入画面'
@@ -274,7 +338,11 @@ camera.onclick=async()=>{
   }catch(err){
     if(id!==ticket)return
     console.error(err);stopCamera()
-    notice(({NotAllowedError:'未获得摄像头权限，请在浏览器中允许访问后重试',NotFoundError:'没有检测到摄像头，可用鼠标或数字键操作',NotReadableError:'摄像头被占用或不可用，请关闭其他视频应用后重试'})[err.name]||'本地模型启动失败，请检查 engine 文件夹是否完整',5200)
+    if(startingModel){
+      notice(err.message||'手势识别启动失败，请刷新后重试',12000)
+    }else{
+      notice(({NotAllowedError:'未获得摄像头权限，请在浏览器中允许访问后重试',NotFoundError:'没有检测到摄像头，可用鼠标或触屏操作',NotReadableError:'摄像头被占用或不可用，请关闭其他视频应用后重试'})[err.name]||err.message||'无法打开摄像头，请重试',12000)
+    }
   }
 }
 addEventListener('pagehide',stopCamera)
